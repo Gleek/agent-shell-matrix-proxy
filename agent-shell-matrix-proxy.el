@@ -1,7 +1,7 @@
-;;; agent-shell-matrix-handoff.el --- Matrix handoff for agent-shell -*- lexical-binding: t; -*-
+;;; agent-shell-matrix-proxy.el --- Matrix handoff for agent-shell -*- lexical-binding: t; -*-
 
 ;; Author: Copilot
-;; Version: 1.1.0
+;; Version: 1.1.1
 ;; Package-Requires: ((emacs "29.1") (agent-shell "0.98.4"))
 ;; URL: https://github.com/Gleek/agent-shell-matrix-proxy
 
@@ -788,6 +788,6 @@ If no active handoff, initiates one. If active, returns to Emacs."
 (with-eval-after-load 'agent-shell
   (define-key agent-shell-mode-map (kbd "C-c H") #'agent-shell-matrix-toggle))
 
-(provide 'agent-shell-matrix-handoff)
+(provide 'agent-shell-matrix-proxy)
 
-;;; agent-shell-matrix-handoff.el ends here
+;;; agent-shell-matrix-proxy.el ends here

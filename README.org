@@ -112,9 +112,9 @@ With Elpaca and its use-package integration enabled, install the Emacs bridge
 from a version tag:
 
 #+begin_src emacs-lisp
-(use-package agent-shell-matrix-handoff
-  :ensure (:host github :repo "Gleek/agent-shell-matrix-proxy" :tag "v1.1.0"
-           :files ("agent-shell-matrix-handoff.el" "agent-shell-matrix-quiet-receipts.el"))
+(use-package agent-shell-matrix-proxy
+  :ensure (:host github :repo "Gleek/agent-shell-matrix-proxy" :tag "v1.1.1"
+           :files ("agent-shell-matrix-proxy.el" "agent-shell-matrix-quiet-receipts.el"))
   :commands (agent-shell-matrix-handoff agent-shell-matrix-return))
 #+end_src
 

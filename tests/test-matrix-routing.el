@@ -2,7 +2,7 @@
 (require 'cl-lib)
 (require 'ert)
 (require 'agent-shell)
-(load-file (expand-file-name "../agent-shell-matrix-handoff.el"
+(load-file (expand-file-name "../agent-shell-matrix-proxy.el"
                             (file-name-directory load-file-name)))
 
 (defvar-local matrix-fixture-session "selected")

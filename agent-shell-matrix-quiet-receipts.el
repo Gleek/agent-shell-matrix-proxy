@@ -4,7 +4,7 @@
 (require 'subr-x)
 
 (defvar agent-shell-matrix-quiet--directory nil)
-(declare-function agent-shell-matrix-handoff--relay-async "agent-shell-matrix-handoff")
+(declare-function agent-shell-matrix-handoff--relay-async "agent-shell-matrix-proxy")
 (declare-function master-background-updates--read-record "master-background-updates")
 (declare-function master-background-updates--session "master-background-updates")
 (declare-function master-background-updates--current-generation-p "master-background-updates")
