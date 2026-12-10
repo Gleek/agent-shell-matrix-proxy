@@ -189,10 +189,17 @@ The bot exposes an HTTP API for programmatic access:
 |--------------------+--------+-----------------------|
 | =/handoff=           | POST   | Initiate session      |
 | =/webhook/message=   | POST   | Relay message to room |
+| =/typing=            | POST   | Set typing status     |
 | =/session/{room_id}= | GET    | Query session status  |
 | =/sessions=          | GET    | List active sessions  |
 
 All endpoints require =Authorization: Bearer <webhook-secret>=.
+
+Upgrade the bot and Emacs bridge together before starting a handoff. The
+bot checks =ALLOWED_USERS= before dispatching Matrix prompts or commands.
+An older bot does not enforce this check. Both =/webhook/message= and
+=/typing= now require the active =room_id= and =session_id= pair. The bot
+also includes the pair in all callbacks to Emacs, including commands.
 
 ** Handoff request
 
@@ -264,3 +271,11 @@ history is stored — the bot is a stateless relay.
 * License
 
 GPL-3.0-or-later
+
+* Encrypted inbound images
+
+The selected Agent Shell must advertise ACP image support and be idle.
+Send a PNG or JPEG of up to 1 MiB as an image in the encrypted room.
+The bot accepts verified encrypted events from allowed senders and
+downloads authenticated media from its own homeserver only. The bridge
+keeps the image in memory and passes it as an ACP image content block.

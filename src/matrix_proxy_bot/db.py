@@ -193,8 +193,9 @@ class SessionDB:
         current_mode: Optional[str] = None,
         available_models: Optional[list[str]] = None,
         current_model: Optional[str] = None,
+        owner: Optional[str] = None,
     ) -> None:
-        """Update webhook details and capabilities for a session."""
+        """Update webhook details and optionally transfer ownership atomically."""
         now = datetime.utcnow()
         expires_at = None
         if ttl_seconds:
@@ -206,14 +207,14 @@ class SessionDB:
                        quiet_mode = ?, ttl_seconds = ?, handoff_expires_at = ?,
                        last_message_at = ?,
                        available_modes = ?, current_mode = ?,
-                       available_models = ?, current_model = ?
+                       available_models = ?, current_model = ?, owner = COALESCE(?, owner)
                    WHERE room_id = ?""",
                 (webhook_url, webhook_secret, quiet_mode, ttl_seconds,
                  expires_at, now.isoformat(),
                  json.dumps(available_modes) if available_modes else None,
                  current_mode,
                  json.dumps(available_models) if available_models else None,
-                 current_model,
+                 current_model, owner,
                  room_id),
             )
             await db.commit()

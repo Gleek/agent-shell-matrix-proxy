@@ -209,18 +209,18 @@ def main():
     test("Get session details", "GET", f"/session/{encoded}", None, 200)
     time.sleep(0.5)
     
-    # Test 9: Command handler - !return
-    header("Test 9: Command handler - !return")
+    # Test 9: Returned sessions reject subsequent output.
+    header("Test 9: Reject output after handoff ends")
     data = {
         "room_id": room_id,
         "session_id": session_id,
-        "message": "!return"
+        "response_text": "Output after return"
     }
-    test("Send !return command", "POST", "/webhook/message", data, 200)
+    test("Reject output for inactive session", "POST", "/webhook/message", data, 404)
     time.sleep(1)
     
-    # Test 10: Verify owner changed to emacs
-    header("Test 10: Verify !return changed owner")
+    # Test 10: Verify owner changed to emacs.
+    header("Test 10: Verify handoff_end changed owner")
     encoded = quote(room_id, safe='')
     response, result = test(
         "Get session and verify owner",

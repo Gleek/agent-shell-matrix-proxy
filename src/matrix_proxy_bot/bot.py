@@ -1,6 +1,9 @@
 """Main bot implementation with handoff and relay logic."""
 
 import asyncio
+import base64
+import re
+from urllib.parse import quote, urlsplit
 import logging
 import json
 import hashlib
@@ -9,11 +12,12 @@ from pathlib import Path
 from typing import Optional
 from datetime import datetime, timedelta
 
+import aiohttp
 import markdown
 from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel
 import uvicorn
-from nio import AsyncClient, RoomMessageText, RoomMessageUnknown, RoomCreateResponse, RoomVisibility, MatrixRoom
+from nio import AsyncClient, RoomEncryptedImage, RoomMessageText, RoomMessageUnknown, RoomCreateResponse, RoomVisibility, MatrixRoom
 from nio.responses import LoginError, KeysQueryError, SyncError, SyncResponse
 from nio.events.room_events import UnknownEvent
 
@@ -87,10 +91,17 @@ class HandoffResponse(BaseModel):
     session_hash: str
 
 
-class WebhookMessageRequest(BaseModel):
-    """Response message from agent-shell webhook."""
+class SessionRoute(BaseModel):
     room_id: str
     session_id: str
+
+
+class TypingRequest(SessionRoute):
+    typing: bool = True
+
+
+class WebhookMessageRequest(SessionRoute):
+    """Response message from agent-shell webhook."""
     response_text: Optional[str] = None
     format: Optional[str] = None  # plain, markdown, html
     formatted_body: Optional[str] = None
@@ -223,7 +234,6 @@ class ProxyBot:
                             logger.error(f"Reinvite failed for {user_id}: {invite_err}")
                     
                     # Update owner and refresh webhook details (may have changed)
-                    await self.db.set_owner(room_id, "matrix")
                     await self.db.update_webhook(
                         room_id,
                         webhook_url=req.webhook_url,
@@ -234,6 +244,7 @@ class ProxyBot:
                         current_mode=req.current_mode,
                         available_models=req.available_models,
                         current_model=req.current_model,
+                        owner="matrix",
                     )
                 else:
                     # Create new room — name is agent-{hostname}, with .N suffix if needed
@@ -319,18 +330,14 @@ class ProxyBot:
                 raise HTTPException(status_code=500, detail=str(e))
 
         @self.app.post("/typing")
-        async def set_typing(req: dict, authorization: str = Header(None)):
+        async def set_typing(req: TypingRequest, authorization: str = Header(None)):
             """Set typing indicator in a Matrix room."""
             if not self._validate_auth(authorization):
                 raise HTTPException(status_code=401, detail="Unauthorized")
+            await self._require_active_route(req)
             try:
-                room_id = req.get("room_id", "")
-                is_typing = req.get("typing", True)
-                # Ensure bot has joined the room
-                if room_id not in self.client.rooms:
-                    await self.client.join(room_id)
-                result = await self.client.room_typing(room_id, is_typing, timeout=30000)
-                logger.info(f"Typing indicator {is_typing} for {room_id}: {result}")
+                result = await self.client.room_typing(req.room_id, req.typing, timeout=30000)
+                logger.info(f"Typing indicator {req.typing} for {req.room_id}: {result}")
                 return {"status": "ok"}
             except Exception as e:
                 logger.warning(f"Typing indicator error: {e}")
@@ -344,15 +351,12 @@ class ProxyBot:
             
             logger.info(f"Webhook message for {req.room_id}")
             
-            # Verify session exists
-            session = await self.db.get_session(req.room_id)
-            if not session:
-                raise HTTPException(status_code=404, detail="Session not found")
+            session = await self._require_active_route(req)
             
             try:
                 # Command response (handoff_end, close_session, etc.)
                 if req.action:
-                    await self._handle_command_response(req.room_id, req.action, req.session_id)
+                    await self._handle_command_response(req.room_id, req.action)
                 
                 # Message response
                 elif req.response_text:
@@ -423,6 +427,12 @@ class ProxyBot:
                 "total": len(sessions)
             }
 
+    async def _require_active_route(self, route: SessionRoute) -> dict:
+        session = await self.db.get_session(route.room_id)
+        if not session or session["session_id"] != route.session_id or session["owner"] != "matrix":
+            raise HTTPException(status_code=404, detail="Active session not found")
+        return session
+
     def _validate_auth(self, auth_header: Optional[str]) -> bool:
         """Validate webhook authorization header."""
         if not auth_header:
@@ -491,6 +501,7 @@ class ProxyBot:
                 logger.exception(f"Error handling room message: {e}")
         
         self.client.add_event_callback(on_message, RoomMessageText)
+        self.client.add_event_callback(self._handle_matrix_image, RoomEncryptedImage)
 
         # Handle RoomMessageUnknown (verification requests arrive as this type)
         async def on_unknown_message(room, event):
@@ -539,16 +550,13 @@ class ProxyBot:
                 expired = await self.db.get_expired_sessions()
                 for session in expired:
                     room_id = session["room_id"]
-                    webhook_url = session["agent_shell_webhook_url"]
-                    webhook_secret = session["agent_shell_secret"]
                     
                     logger.info(f"TTL expired for session {room_id}")
                     
                     # Notify agent-shell
                     try:
                         await self._call_webhook(
-                            webhook_url,
-                            webhook_secret,
+                            session,
                             {"action": "handoff_end", "reason": "ttl_expired"}
                         )
                     except Exception as e:
@@ -629,14 +637,95 @@ class ProxyBot:
                 logger.info("Sync recovered; resetting backoff")
             backoff = self.SYNC_BACKOFF_INITIAL
 
+    MAX_IMAGE_BYTES = 1024 * 1024
+
+    def _accept_image_device(self, event: RoomEncryptedImage) -> bool:
+        return event.verified
+
+    async def _download_matrix_image(self, event: RoomEncryptedImage) -> bytes:
+        """Fetch a bounded encrypted original from the configured homeserver."""
+        media = urlsplit(event.url)
+        server_name = self.config.user_id.split(":", 1)[1]
+        if (media.scheme != "mxc" or media.netloc != server_name or media.query or media.fragment
+                or not re.fullmatch(r"/[A-Za-z0-9_-]+", media.path)
+                or not self.client.access_token):
+            raise ValueError("Expected an authenticated local Matrix media ID")
+        url = (f"{self.config.homeserver.rstrip('/')}/_matrix/client/v1/media/download/"
+               f"{quote(server_name, safe='')}{media.path}")
+        headers = {"Authorization": f"Bearer {self.client.access_token}"}
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as client:
+            async with client.get(url, headers=headers, allow_redirects=False) as response:
+                if response.status != 200:
+                    raise ValueError("Matrix media download failed")
+                if response.content_length is not None and response.content_length > self.MAX_IMAGE_BYTES:
+                    raise ValueError("Matrix image exceeds the size limit")
+                ciphertext = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    if len(ciphertext) + len(chunk) > self.MAX_IMAGE_BYTES:
+                        raise ValueError("Matrix image exceeds the size limit")
+                    ciphertext.extend(chunk)
+        from nio.crypto.attachments import decrypt_attachment
+
+        return decrypt_attachment(bytes(ciphertext), event.key["k"], event.hashes["sha256"], event.iv)
+
+    async def _handle_matrix_image(self, room: MatrixRoom, event: RoomEncryptedImage):
+        """Forward one verified encrypted PNG/JPEG to the exact active Emacs route."""
+        if (not room.encrypted or not event.decrypted
+                or event.sender == self.config.user_id or event.sender not in self.config.allowed_users
+                or not self._accept_image_device(event)):
+            return
+        room_id = room.room_id
+        session = await self.db.get_session(room_id)
+        if not session or session["owner"] != "matrix":
+            return
+
+        async def same_route():
+            current = await self.db.get_session(room_id)
+            return current and current["owner"] == "matrix" and all(
+                current[key] == session[key] for key in (
+                    "session_id", "agent_shell_webhook_url", "agent_shell_secret")
+            )
+
+        try:
+            signature = {"image/png": b"\x89PNG\r\n\x1a\n",
+                         "image/jpeg": b"\xff\xd8\xff"}.get(event.mimetype)
+            size = event.source["content"].get("info", {}).get("size")
+            if not signature or (size is not None and (
+                    type(size) is not int or not 0 < size <= self.MAX_IMAGE_BYTES)):
+                raise ValueError("Unsupported Matrix image type or size")
+            image = await self._download_matrix_image(event)
+            if not image.startswith(signature):
+                raise ValueError("Matrix image does not match its declared type")
+        except Exception:
+            if await same_route():
+                await self.send_to_room(room_id, "Image rejected: use a valid local PNG or JPEG up to 1 MiB.")
+            return
+
+        if not await same_route():
+            return
+        try:
+            result = await self._call_webhook(session, {"action": "image", "image": {
+                "mime_type": event.mimetype, "data": base64.b64encode(image).decode("ascii"),
+            }})
+            status = result.get("status")
+        except Exception:
+            status = "unknown"
+        if status != "ok" and await same_route():
+            notice = {
+                "busy": "Image not sent: wait until the selected Emacs session is idle.",
+                "unsupported": "Image not sent: the selected agent does not advertise image support.",
+                "rejected": "Emacs rejected the image.",
+            }.get(status, "Image delivery was not confirmed. Check Emacs before trying again.")
+            await self.send_to_room(room_id, notice)
+
     async def _handle_room_message(self, room_id: str, event: RoomMessageText):
         """Handle incoming Matrix room message."""
         try:
             sender = event.sender
             body = event.body
 
-            # Skip bot's own messages
-            if sender == self.config.user_id:
+            if sender == self.config.user_id or sender not in self.config.allowed_users:
                 return
 
             logger.info(f"Matrix message in {room_id}: {body[:50]}...")
@@ -656,21 +745,21 @@ class ProxyBot:
             parsed = CommandParser.parse(body)
             
             if parsed.get("is_command"):
-                await self._handle_command(room_id, parsed, sender)
+                await self._handle_command(session, parsed)
             else:
                 # Relay to agent-shell webhook
-                await self._relay_to_webhook(room_id, body, sender)
+                await self._relay_to_webhook(session, body, sender)
                 await self.db.touch(room_id)
         except Exception as e:
             logger.exception(f"Error handling room message in {room_id}: {e}")
 
-    async def _handle_command(self, room_id: str, parsed: dict, sender: str):
+    async def _handle_command(self, session: dict, parsed: dict):
         """Execute a command (built-in or dynamic mode/model)."""
+        room_id = session["room_id"]
         try:
             if parsed.get("error"):
                 # Check if it's a dynamic command before reporting error
-                session = await self.db.get_session(room_id)
-                if session and await self._try_dynamic_command(room_id, session, parsed):
+                if await self._try_dynamic_command(room_id, session, parsed):
                     return
                 await self.send_to_room(room_id, f"❌ {parsed['error']}")
                 return
@@ -678,7 +767,7 @@ class ProxyBot:
             action = parsed.get("action")
             
             if action == "handoff_end":
-                await self._return_to_emacs(room_id)
+                await self._return_to_emacs(session)
             
             elif action == "close_session":
                 await self._close_session(room_id)
@@ -740,8 +829,7 @@ class ProxyBot:
         """Send set_mode action to Emacs and confirm."""
         try:
             await self._call_webhook(
-                session["agent_shell_webhook_url"],
-                session["agent_shell_secret"],
+                session,
                 {"action": "set_mode", "value": mode}
             )
             await self.db.update_current(room_id, mode=mode)
@@ -754,8 +842,7 @@ class ProxyBot:
         """Send set_model action to Emacs and confirm."""
         try:
             await self._call_webhook(
-                session["agent_shell_webhook_url"],
-                session["agent_shell_secret"],
+                session,
                 {"action": "set_model", "value": model}
             )
             await self.db.update_current(room_id, model=model)
@@ -764,21 +851,20 @@ class ProxyBot:
             logger.error(f"Failed to set model: {e}")
             await self.send_to_room(room_id, f"❌ Failed to set model: {str(e)[:100]}")
 
-    async def _return_to_emacs(self, room_id: str):
+    async def _return_to_emacs(self, session: dict):
         """Return session to Emacs."""
-        session = await self.db.get_session(room_id)
-        if not session:
-            return
+        room_id = session["room_id"]
 
         # Notify agent-shell
         try:
             await self._call_webhook(
-                session["agent_shell_webhook_url"],
-                session["agent_shell_secret"],
+                session,
                 {"action": "handoff_end"}
             )
         except Exception as e:
             logger.error(f"Failed to notify webhook: {e}")
+            await self.send_to_room(room_id, "❌ Return could not be confirmed in Emacs")
+            return
 
         # Update owner
         await self.db.set_owner(room_id, "emacs")
@@ -886,50 +972,45 @@ class ProxyBot:
         )
         await self.send_to_room(room_id, status_text, html, "org.matrix.custom.html")
 
-    async def _relay_to_webhook(self, room_id: str, message: str, sender: str):
+    async def _relay_to_webhook(self, session: dict, message: str, sender: str):
         """Relay user message to agent-shell webhook."""
-        session = await self.db.get_session(room_id)
-        if not session:
-            return
-
-        payload = {
-            "room_id": room_id,
-            "session_id": session["session_id"],
-            "sender": sender,
-            "message": message
+        room_id = session["room_id"]
+        notices = {
+            "queued": "Added to the Agent Shell prompt queue.",
+            "steering": "Steering requested.",
+            "rejected": "Emacs rejected this prompt.",
         }
-
+        unconfirmed = "Delivery was not confirmed. Check Emacs before trying again."
         try:
-            response = await self._call_webhook(
-                session["agent_shell_webhook_url"],
-                session["agent_shell_secret"],
-                payload
-            )
-            logger.info(f"Relayed to webhook: {message[:50]}...")
-        except asyncio.TimeoutError:
-            await self.send_to_room(room_id, "❌ Webhook timeout (agent-shell not responding)")
-        except Exception as e:
-            logger.error(f"Webhook relay error: {e}")
-            await self.send_to_room(room_id, f"❌ Relay error: {str(e)[:100]}")
+            response = await self._call_webhook(session, {"sender": sender, "message": message})
+            status = response.get("status")
+            notice = None if status == "ok" else notices.get(status, unconfirmed)
+        except aiohttp.ClientResponseError as exc:
+            logger.warning("Emacs prompt relay returned HTTP %s", exc.status)
+            notice = "Emacs rejected this prompt." if exc.status in (400, 401, 404) else unconfirmed
+        except Exception:
+            logger.warning("Could not confirm Emacs prompt delivery", exc_info=True)
+            notice = unconfirmed
+        if notice:
+            await self.send_to_room(room_id, notice)
 
-    async def _handle_command_response(self, room_id: str, action: str, session_id: str):
+    async def _handle_command_response(self, room_id: str, action: str):
         """Handle command response from webhook."""
         if action == "handoff_end":
             await self.db.set_owner(room_id, "emacs")
             await self.send_to_room(room_id, "✓ Session returned to Emacs")
 
-    async def _call_webhook(self, url: str, secret: str, payload: dict) -> dict:
-        """Call webhook endpoint (timeout after 5s)."""
-        import aiohttp
-        
+    async def _call_webhook(self, session: dict, payload: dict) -> dict:
+        """Call the webhook for this exact room and session (timeout after 5s)."""
+        payload = {**payload, "room_id": session["room_id"], "session_id": session["session_id"]}
         headers = {
-            "Authorization": f"Bearer {secret}",
+            "Authorization": f"Bearer {session['agent_shell_secret']}",
             "Content-Type": "application/json"
         }
-        
+
         timeout = aiohttp.ClientTimeout(total=5)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, json=payload, headers=headers) as resp:
+        async with aiohttp.ClientSession(timeout=timeout) as client:
+            async with client.post(session["agent_shell_webhook_url"], json=payload, headers=headers) as resp:
                 resp.raise_for_status()
                 return await resp.json()
 

@@ -21,6 +21,7 @@
 ;;; Code:
 
 (require 'json)
+(require 'cl-lib)
 (require 'map)
 (require 'seq)
 (require 'ansi-color)
@@ -34,6 +35,7 @@
 (declare-function agent-shell-subscribe-to "agent-shell")
 (declare-function agent-shell-unsubscribe "agent-shell")
 (defvar agent-shell-idle-timeout)
+(defvar acp-logging-enabled)
 
 (defvar agent-shell-matrix-handoff--state nil
   "State during Matrix handoff session.
@@ -66,7 +68,7 @@ Must be set before use."
   :type 'integer
   :group 'agent-shell-matrix)
 
-(defcustom agent-shell-matrix-webhook-host "0.0.0.0"
+(defcustom agent-shell-matrix-webhook-host "127.0.0.1"
   "Host for the webhook server to bind to."
   :type 'string
   :group 'agent-shell-matrix)
@@ -181,7 +183,7 @@ Returns parsed JSON response."
 
 (defun agent-shell-matrix-webhook--parse-http-body (buffer-str)
   "Extract JSON body from HTTP request string BUFFER-STR.
-Validates Content-Length before parsing to avoid truncated payloads."
+Return :incomplete until Content-Length bytes have arrived."
   (let ((header-end (string-match "\r\n\r\n" buffer-str)))
     (when header-end
       (let* ((headers (substring buffer-str 0 header-end))
@@ -189,47 +191,147 @@ Validates Content-Length before parsing to avoid truncated payloads."
              (content-length
               (when (string-match "Content-Length: *\\([0-9]+\\)" headers)
                 (string-to-number (match-string 1 headers)))))
-        (when (or (null content-length)
-                  (>= (length body) content-length))
-          (unless (string-empty-p (string-trim body))
-            (ignore-errors
-              (json-parse-string body :object-type 'alist :array-type 'list))))))))
+        (if (and content-length (< (string-bytes body) content-length))
+            :incomplete
+          (ignore-errors
+            (json-parse-string body :object-type 'alist :array-type 'list)))))))
+
+(defun agent-shell-matrix-handoff--live-route-p ()
+  "Return non-nil if the selected buffer still owns this ACP session."
+  (let ((shell-buffer (cdr (assoc "shell_buffer" agent-shell-matrix-handoff--state)))
+        (session-id (agent-shell-matrix-handoff--state-session-id)))
+    (and (agent-shell-matrix-handoff--state-room-id)
+         session-id
+         (buffer-live-p shell-buffer)
+         (with-current-buffer shell-buffer
+           (and (derived-mode-p 'agent-shell-mode)
+                (equal session-id
+                       (map-nested-elt (agent-shell--state) '(:session :id))))))))
 
 (defun agent-shell-matrix-webhook--process-message (payload)
-  "Process incoming webhook message from matrix-proxy-bot."
+  "Process PAYLOAD only for the selected room and live session."
   (let ((action (alist-get 'action payload))
         (value (alist-get 'value payload))
         (msg (alist-get 'message payload))
-        (shell-buffer (and agent-shell-matrix-handoff--state
-                          (cdr (assoc "shell_buffer" agent-shell-matrix-handoff--state)))))
-    
-    (cond
-     ;; Command: handoff_end
-     ((and action (string= action "handoff_end"))
-      (agent-shell-matrix-handoff--cleanup)
-      (message "✓ Session returned to Emacs"))
-
-     ;; Command: set_mode
-     ((and action (string= action "set_mode") value shell-buffer)
-      (with-current-buffer shell-buffer
-        (agent-shell-matrix-handoff--set-mode value))
-      (message "✓ Mode → %s" value))
-
-     ;; Command: set_model
-     ((and action (string= action "set_model") value shell-buffer)
-      (with-current-buffer shell-buffer
-        (agent-shell-matrix-handoff--set-model value))
-      (message "✓ Model → %s" value))
-     
-     ;; Regular message from user in Matrix - submit to agent via shell-maker
-     (msg
-      (when shell-buffer
-        (let ((room-id (cdr (assoc "room_id" agent-shell-matrix-handoff--state))))
-          (when room-id
-            (agent-shell-matrix-handoff--set-typing room-id t)
-            (setq agent-shell-matrix-handoff--typing t)))
+        (room-id (agent-shell-matrix-handoff--state-room-id))
+        (session-id (agent-shell-matrix-handoff--state-session-id))
+        (shell-buffer (cdr (assoc "shell_buffer" agent-shell-matrix-handoff--state))))
+    (when (and (agent-shell-matrix-handoff--live-route-p)
+               (equal room-id (alist-get 'room_id payload))
+               (equal session-id (alist-get 'session_id payload)))
+      (cond
+       ((equal action "handoff_end")
+        (agent-shell-matrix-handoff--cleanup)
+        (message "✓ Session returned to Emacs")
+        t)
+       ((and (equal action "set_mode") (stringp value))
         (with-current-buffer shell-buffer
-          (shell-maker-submit :input msg)))))))
+          (agent-shell-matrix-handoff--set-mode value))
+        (message "✓ Mode → %s" value)
+        t)
+       ((and (equal action "set_model") (stringp value))
+        (with-current-buffer shell-buffer
+          (agent-shell-matrix-handoff--set-model value))
+        (message "✓ Model → %s" value)
+        t)
+       ((equal action "image")
+        (with-current-buffer shell-buffer
+          (agent-shell-matrix-handoff--submit-image (alist-get 'image payload))))
+       ((and (null action) (stringp msg))
+        (with-current-buffer shell-buffer
+          (agent-shell-matrix-handoff--submit-prompt msg)))))))
+
+(defconst agent-shell-matrix-handoff--image-limit (* 1024 1024))
+
+(defun agent-shell-matrix-handoff--submit-image (image)
+  "Submit IMAGE as one in-memory ACP block for the idle selected shell."
+  (let* ((mime (alist-get 'mime_type image))
+         (data (alist-get 'data image))
+         (signature (pcase mime
+                      ("image/png" (unibyte-string 137 80 78 71 13 10 26 10))
+                      ("image/jpeg" (unibyte-string 255 216 255))))
+         (bytes (and signature (stringp data)
+                     (<= (length data) (* 4 (ceiling agent-shell-matrix-handoff--image-limit 3)))
+                     (ignore-errors (base64-decode-string data)))))
+    (cond
+     ((not (and bytes (<= (length bytes) agent-shell-matrix-handoff--image-limit)
+                (string-prefix-p signature bytes))) 'rejected)
+     ((not (map-nested-elt (agent-shell--state) '(:prompt-capabilities :image))) 'unsupported)
+     ((or (shell-maker-busy) (map-elt (agent-shell--state) :pending-prompts)) 'busy)
+     (t
+      (let ((buffer (current-buffer))
+            (prompt "Image attachment from Matrix.")
+            (original (symbol-function 'agent-shell--prompt-content-blocks))
+            consumed
+            (acp-logging-enabled nil))
+        (cl-letf (((symbol-function 'agent-shell--prompt-content-blocks)
+                   (lambda (text)
+                     (if (and (not consumed) (eq buffer (current-buffer)) (equal text prompt))
+                         (progn
+                           (setq consumed t)
+                           `[((type . "text") (text . ,prompt))
+                             ((type . "image") (mimeType . ,mime) (data . ,data))])
+                       (funcall original text)))))
+          (let ((status (agent-shell-matrix-handoff--submit-prompt prompt)))
+            (if (and (eq status t) (not consumed)) 'unknown status))))))))
+
+(defun agent-shell-matrix-handoff--submit-prompt (prompt)
+  "Deliver PROMPT in the selected shell and return its delivery status."
+  (if (or (string-empty-p (string-trim prompt)) (not (agent-shell-initialized-p)))
+      'rejected
+    (condition-case err
+        (if (and (shell-maker-busy) (agent-shell-steering-supported-p)
+                 (not (eq agent-shell-busy-submit-default-function
+                          #'agent-shell-busy-submit-queue)))
+            (progn
+              (agent-shell-matrix-handoff--steer prompt)
+              'steering)
+          ;; Native queue draining keeps the current draft separate from
+          ;; incoming prompts and respects already queued local follow-ups.
+          (let ((busy (shell-maker-busy))
+                (pending (map-elt (agent-shell--state) :pending-prompts)))
+            (agent-shell--prompt-queue-enqueue :prompt prompt)
+            (unless busy
+              (agent-shell-matrix-handoff--set-typing
+               (agent-shell-matrix-handoff--state-room-id) t)
+              (setq agent-shell-matrix-handoff--typing t)
+              (agent-shell--prompt-queue-process-next))
+            (if (or busy pending) 'queued t)))
+      (error
+       (message "Matrix delivery could not be confirmed: %s" (error-message-string err))
+       'unknown))))
+
+(defun agent-shell-matrix-handoff--steer (prompt)
+  "Send one native steering request and report what the agent confirms."
+  (let* ((state (agent-shell--state))
+         (handoff agent-shell-matrix-handoff--state)
+         (session-id (agent-shell-matrix-handoff--state-session-id))
+         (room-id (agent-shell-matrix-handoff--state-room-id))
+         (report (lambda (text)
+                   (when (eq handoff agent-shell-matrix-handoff--state)
+                     (agent-shell-matrix-handoff--relay-async room-id session-id text))))
+         (unconfirmed "Steering was not confirmed. Check Emacs before trying again."))
+    (agent-shell--send-request
+     :state state
+     :client (map-elt state :client)
+     :buffer (current-buffer)
+     :request (agent-shell-experimental--make-session-steering-request
+               :session-id session-id
+               :prompt (agent-shell--prompt-content-blocks
+                        (agent-shell--expand-truncated-regions prompt)))
+     :on-success
+     (lambda (response)
+       (pcase (map-elt response 'outcome)
+         ("injected"
+          (unwind-protect
+              (when (eq state (agent-shell--state))
+                (agent-shell-experimental--render-steered-prompt :state state :prompt prompt))
+            (funcall report "Steered the running turn.")))
+         ("startedNewTurn" (funcall report "The agent started a new turn."))
+         ("promptRequired" (funcall report "The turn ended before steering. Send again when idle."))
+         ("failed" (funcall report "The agent declined the steering request."))
+         (_ (funcall report unconfirmed))))
+     :on-failure (lambda (&rest _) (funcall report unconfirmed)))))
 
 (defun agent-shell-matrix-handoff--set-mode (mode-name)
   "Set agent-shell session mode to MODE-NAME programmatically."
@@ -315,6 +417,7 @@ Validates Content-Length before parsing to avoid truncated payloads."
   "Asynchronously set typing indicator for ROOM-ID."
   (let* ((url (concat agent-shell-matrix-bot-url "/typing"))
          (json-data (json-encode (list (cons "room_id" room-id)
+                                       (cons "session_id" (agent-shell-matrix-handoff--state-session-id))
                                        (cons "typing" (if typing t :json-false))))))
     (start-process "matrix-typing" nil "curl" "-s"
                    "-X" "POST"
@@ -335,54 +438,68 @@ Validates Content-Length before parsing to avoid truncated payloads."
     (car args))
    (t nil)))
 
-(defun agent-shell-matrix-handoff--flush-output ()
-  "Send accumulated agent output to Matrix room and stop typing."
+(defun agent-shell-matrix-handoff--instance ()
+  "Return the identity of the current handoff instance."
+  (cdr (assoc "instance" agent-shell-matrix-handoff--state)))
+
+(defun agent-shell-matrix-handoff--flush-output (&optional instance)
+  "Flush reply text if INSTANCE still identifies the current handoff."
   (when (and agent-shell-matrix-handoff--state
-             (not (string-empty-p agent-shell-matrix-handoff--output-buffer)))
-    (let* ((room-id (cdr (assoc "room_id" agent-shell-matrix-handoff--state)))
-           (session-id (cdr (assoc "session_id" agent-shell-matrix-handoff--state)))
-           (text (string-trim (ansi-color-filter-apply
-                               agent-shell-matrix-handoff--output-buffer))))
+             (or (null instance)
+                 (eq instance (agent-shell-matrix-handoff--instance))))
+    (when agent-shell-matrix-handoff--relay-timer
+      (cancel-timer agent-shell-matrix-handoff--relay-timer)
+      (setq agent-shell-matrix-handoff--relay-timer nil))
+    (let ((output agent-shell-matrix-handoff--output-buffer))
       (setq agent-shell-matrix-handoff--output-buffer "")
-      (setq agent-shell-matrix-handoff--relay-timer nil)
-      (when (and room-id (not (string-empty-p text)))
-        (agent-shell-matrix-handoff--relay-async room-id session-id text))
-      ;; Stop typing indicator
-      (when (and room-id agent-shell-matrix-handoff--typing)
-        (agent-shell-matrix-handoff--set-typing room-id nil)
-        (setq agent-shell-matrix-handoff--typing nil)))))
+      (when (and (agent-shell-matrix-handoff--live-route-p)
+                 (not (string-empty-p output)))
+        (let ((room-id (agent-shell-matrix-handoff--state-room-id))
+              (session-id (agent-shell-matrix-handoff--state-session-id))
+              (text (string-trim (ansi-color-filter-apply output))))
+          (unless (string-empty-p text)
+            (agent-shell-matrix-handoff--relay-async room-id session-id text))
+          (when agent-shell-matrix-handoff--typing
+            (agent-shell-matrix-handoff--set-typing room-id nil)
+            (setq agent-shell-matrix-handoff--typing nil)))))))
 
 (defun agent-shell-matrix-handoff--notification-advice (orig-fun &rest args)
   "Advice around `agent-shell--on-notification' to relay streaming text.
 
-Streams `agent_message_chunk' content to Matrix during handoff.  Tool
-calls, turn completion, and idle nudges are handled separately via
-`agent-shell-subscribe-to' (see
-`agent-shell-matrix-handoff--install-subscriptions') since those are
-exposed as first-class events upstream.  Streaming text chunks are not
-yet exposed as events, so this advice remains for that one case."
-  (apply orig-fun args)
-  (when agent-shell-matrix-handoff--state
-    (let* ((notification (agent-shell-matrix-handoff--extract-notification args))
-           (update (map-elt (map-elt notification 'params) 'update))
-           (session-update (and update (map-elt update 'sessionUpdate))))
-      (when (equal session-update "agent_message_chunk")
-        (let ((text (map-nested-elt update '(content text))))
-          (when text
-            (setq agent-shell-matrix-handoff--output-buffer
-                  (concat agent-shell-matrix-handoff--output-buffer text))
-            (when agent-shell-matrix-handoff--relay-timer
-              (cancel-timer agent-shell-matrix-handoff--relay-timer))
-            (setq agent-shell-matrix-handoff--relay-timer
-                  (run-at-time 2.0 nil #'agent-shell-matrix-handoff--flush-output))))))))
+Forward only `agent_message_chunk' text.  A `tool_call' ends the
+current block of reply text; its payload and later updates stay in Emacs."
+  (prog1 (apply orig-fun args)
+    (when (and (agent-shell-matrix-handoff--live-route-p)
+               (eq (map-elt (plist-get args :state) :buffer)
+                   (cdr (assoc "shell_buffer" agent-shell-matrix-handoff--state))))
+      (let* ((notification (agent-shell-matrix-handoff--extract-notification args))
+             (params (map-elt notification 'params))
+             (update (map-elt params 'update)))
+        (when (equal (map-elt params 'sessionId)
+                     (agent-shell-matrix-handoff--state-session-id))
+          (pcase (map-elt update 'sessionUpdate)
+            ("tool_call"
+             (when agent-shell-matrix-handoff--relay-timer
+               (cancel-timer agent-shell-matrix-handoff--relay-timer)
+               (setq agent-shell-matrix-handoff--relay-timer nil))
+             (agent-shell-matrix-handoff--flush-output))
+            ("agent_message_chunk"
+             (let ((text (map-nested-elt update '(content text))))
+               (when (stringp text)
+                 (setq agent-shell-matrix-handoff--output-buffer
+                       (concat agent-shell-matrix-handoff--output-buffer text))
+                 (when agent-shell-matrix-handoff--relay-timer
+                   (cancel-timer agent-shell-matrix-handoff--relay-timer))
+                 (setq agent-shell-matrix-handoff--relay-timer
+                       (run-at-time 2.0 nil #'agent-shell-matrix-handoff--flush-output
+                                    (agent-shell-matrix-handoff--instance))))))))))))
 
-;;; Event subscriptions (idle / tool-call / turn-complete)
+;;; Event subscriptions (idle / turn-complete)
 ;;
 ;; Upstream agent-shell exposes a pub/sub event system via
 ;; `agent-shell-subscribe-to'.  We use it for everything that has a
 ;; first-class event:
 ;;
-;;   tool-call-update -> relay "🔧 title" to Matrix
 ;;   turn-complete    -> flush any pending streamed text
 ;;   idle             -> nudge Matrix that the agent is waiting on the user
 ;;
@@ -397,35 +514,10 @@ yet exposed as events, so this advice remains for that one case."
   "Return current handoff session id, or nil."
   (cdr (assoc "session_id" agent-shell-matrix-handoff--state)))
 
-(defun agent-shell-matrix-handoff--on-tool-call-update (event)
-  "Relay tool-call updates from EVENT to the Matrix room.
-Deduplicates by `:tool-call-id' so a single tool only emits one Matrix
-line per turn, regardless of how many `tool-call-update' events fire."
-  (when agent-shell-matrix-handoff--state
-    (let* ((data (map-elt event :data))
-           (tool-call-id (map-elt data :tool-call-id))
-           (tool-call (map-elt data :tool-call))
-           (title (map-elt tool-call :title))
-           (room-id (agent-shell-matrix-handoff--state-room-id))
-           (session-id (agent-shell-matrix-handoff--state-session-id))
-           (announced (cdr (assoc "announced_tool_calls"
-                                  agent-shell-matrix-handoff--state))))
-      (when (and title room-id tool-call-id
-                 (not (member tool-call-id announced)))
-        (setf (alist-get "announced_tool_calls"
-                         agent-shell-matrix-handoff--state nil nil #'equal)
-              (cons tool-call-id announced))
-        (agent-shell-matrix-handoff--flush-output)
-        (agent-shell-matrix-handoff--relay-async
-         room-id session-id (format "🔧 %s" title))))))
-
 (defun agent-shell-matrix-handoff--on-turn-complete (_event)
-  "Flush pending text and reset per-turn dedup state."
+  "Flush pending reply text."
   (when agent-shell-matrix-handoff--state
-    (agent-shell-matrix-handoff--flush-output)
-    (setf (alist-get "announced_tool_calls"
-                     agent-shell-matrix-handoff--state nil nil #'equal)
-          nil)))
+    (agent-shell-matrix-handoff--flush-output)))
 
 (defun agent-shell-matrix-handoff--idle-message (idle-event)
   "Format the Matrix nudge string for IDLE-EVENT."
@@ -454,24 +546,23 @@ line per turn, regardless of how many `tool-call-update' events fire."
     (message "Matrix handoff ended (agent-shell buffer was killed)")))
 
 (defun agent-shell-matrix-handoff--install-subscriptions (shell-buffer)
-  "Subscribe to agent-shell pub/sub events on SHELL-BUFFER.
-Returns a list of subscription tokens for later cleanup."
-  (list (agent-shell-subscribe-to
-         :shell-buffer shell-buffer
-         :event 'tool-call-update
-         :on-event #'agent-shell-matrix-handoff--on-tool-call-update)
-        (agent-shell-subscribe-to
-         :shell-buffer shell-buffer
-         :event 'turn-complete
-         :on-event #'agent-shell-matrix-handoff--on-turn-complete)
-        (agent-shell-subscribe-to
-         :shell-buffer shell-buffer
-         :event 'idle
-         :on-event #'agent-shell-matrix-handoff--on-idle)
-        (agent-shell-subscribe-to
-         :shell-buffer shell-buffer
-         :event 'clean-up
-         :on-event #'agent-shell-matrix-handoff--on-clean-up)))
+  "Subscribe to events on SHELL-BUFFER for this handoff instance."
+  (let ((instance (agent-shell-matrix-handoff--instance)))
+    (mapcar
+     (lambda (subscription)
+       (agent-shell-subscribe-to
+        :shell-buffer shell-buffer
+        :event (car subscription)
+        :on-event
+        (lambda (event)
+          (when (and (eq instance (agent-shell-matrix-handoff--instance))
+                     (eq shell-buffer (current-buffer))
+                     (or (eq (car subscription) 'clean-up)
+                         (agent-shell-matrix-handoff--live-route-p)))
+            (funcall (cdr subscription) event)))))
+     '((turn-complete . agent-shell-matrix-handoff--on-turn-complete)
+       (idle . agent-shell-matrix-handoff--on-idle)
+       (clean-up . agent-shell-matrix-handoff--on-clean-up)))))
 
 (defun agent-shell-matrix-handoff--remove-subscriptions (shell-buffer tokens)
   "Unsubscribe TOKENS from SHELL-BUFFER (no-op if buffer is dead)."
@@ -521,9 +612,16 @@ the webhook `handoff_end' branch, or the upstream `clean-up' event."
 (defun agent-shell-matrix-webhook--check-auth (buffer-str)
   "Validate Authorization header in HTTP request BUFFER-STR."
   (let ((header-end (or (string-match "\r\n\r\n" buffer-str) (length buffer-str))))
-    (when (string-match "Authorization: *Bearer +\\(\\S-+\\)" (substring buffer-str 0 header-end))
+    (when (string-match "^Authorization: *Bearer +\\(\\S-+\\)" (substring buffer-str 0 header-end))
       (string= (match-string 1 (substring buffer-str 0 header-end))
                agent-shell-matrix-webhook-secret))))
+
+(defun agent-shell-matrix-webhook--client-sentinel (process _event)
+  "Discard a closed PROCESS's request buffer."
+  (unless (process-live-p process)
+    (when-let* ((buffer (gethash process agent-shell-matrix-webhook-connections)))
+      (remhash process agent-shell-matrix-webhook-connections)
+      (kill-buffer buffer))))
 
 (defun agent-shell-matrix-webhook--client-filter (process data)
   "Filter for webhook client connections."
@@ -534,19 +632,21 @@ the webhook `handoff_end' branch, or the upstream `clean-up' event."
     (with-current-buffer buffer
       (insert data)
       (when (string-match "\r\n\r\n" (buffer-string))
-        (let ((request (buffer-string)))
-          (cond
-           ((not (agent-shell-matrix-webhook--check-auth request))
-            (agent-shell-matrix-webhook--send-response process 401 "{\"error\":\"Unauthorized\"}"))
-           (t
-            (let ((payload (agent-shell-matrix-webhook--parse-http-body request)))
-              (if payload
-                  (progn
-                    (agent-shell-matrix-webhook--process-message payload)
-                    (agent-shell-matrix-webhook--send-response process 200 "{\"status\":\"ok\"}"))
-                (agent-shell-matrix-webhook--send-response process 400 "{\"error\":\"Invalid JSON\"}"))))))
-        (remhash process agent-shell-matrix-webhook-connections)
-        (kill-buffer buffer)))))
+        (let* ((request (buffer-string))
+               (authorized (agent-shell-matrix-webhook--check-auth request))
+               (payload (and authorized (agent-shell-matrix-webhook--parse-http-body request)))
+               (response
+                (cond
+                 ((not authorized) '(401 . "{\"error\":\"Unauthorized\"}"))
+                 ((eq payload :incomplete) nil)
+                 ((not (and (consp payload) (consp (car payload))))
+                  '(400 . "{\"error\":\"Invalid JSON\"}"))
+                 ((when-let* ((status (agent-shell-matrix-webhook--process-message payload)))
+                    (cons 200 (json-encode
+                               `((status . ,(if (eq status t) "ok" (symbol-name status))))))))
+                 (t '(404 . "{\"error\":\"No matching handoff action\"}")))))
+          (when response
+            (agent-shell-matrix-webhook--send-response process (car response) (cdr response))))))))
 
 ;;;###autoload
 (defun agent-shell-matrix-webhook-start ()
@@ -564,7 +664,9 @@ the webhook `handoff_end' branch, or the upstream `clean-up' event."
            :service agent-shell-matrix-webhook-port
            :server t
            :host agent-shell-matrix-webhook-host
+           :coding 'utf-8-unix
            :filter #'agent-shell-matrix-webhook--client-filter
+           :sentinel #'agent-shell-matrix-webhook--client-sentinel
            :noquery t))
     (message "✓ Webhook server started on :%d" agent-shell-matrix-webhook-port)))
 
@@ -628,7 +730,8 @@ Use M-x agent-shell-matrix-return to bring the session back."
     (setq agent-shell-matrix-handoff--state
           (list (cons "room_id" room-id)
                 (cons "session_id" session-id)
-                (cons "shell_buffer" (current-buffer))))
+                (cons "shell_buffer" (current-buffer))
+                (cons "instance" (list nil))))
 
     ;; Apply per-event idle timeouts buffer-locally so the agent emits
     ;; `idle' events on a schedule appropriate for handoff (short for
@@ -636,7 +739,7 @@ Use M-x agent-shell-matrix-return to bring the session back."
     (setq-local agent-shell-idle-timeout
                 agent-shell-matrix-handoff-idle-timeout)
 
-    ;; Subscribe to first-class events (tool calls, turn end, idle).
+    ;; Subscribe to turn completion, idle, and cleanup.
     ;; Tokens go in the handoff state so `agent-shell-matrix-return' can
     ;; tear them down symmetrically.
     (let ((tokens (agent-shell-matrix-handoff--install-subscriptions
