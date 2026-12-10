@@ -1,9 +1,9 @@
 ;;; agent-shell-matrix-handoff.el --- Matrix handoff for agent-shell -*- lexical-binding: t; -*-
 
 ;; Author: Copilot
-;; Version: 1.0
-;; Package-Requires: ((emacs "27.1") (agent-shell "1.0"))
-;; URL: https://github.com/edd/matrix-proxy-bot
+;; Version: 1.1.0
+;; Package-Requires: ((emacs "29.1") (agent-shell "0.98.4"))
+;; URL: https://github.com/Gleek/agent-shell-matrix-proxy
 
 ;;; Commentary:
 ;;
